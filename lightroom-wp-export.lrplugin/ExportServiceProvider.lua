@@ -6,6 +6,7 @@ local LrProgressScope = import "LrProgressScope"
 local LrPathUtils     = import "LrPathUtils"
 local LrHttp          = import "LrHttp"
 local LrColor         = import "LrColor"
+local LrDate          = import "LrDate"
 
 local logger = import "LrLogger"("WordPressExport")
 logger:enable("logfile")
@@ -213,12 +214,18 @@ local function parsePhotoDateString(value)
     }
 end
 
+-- Lightroom throws "Unknown key" for keys it does not support, so every lookup
+-- is wrapped in pcall and treated as missing on error.
 local function safeGetFormatted(photo, key)
-    return photo:getFormattedMetadata(key)
+    local ok, value = pcall(function() return photo:getFormattedMetadata(key) end)
+    if ok then return value end
+    return nil
 end
 
 local function safeGetRaw(photo, key)
-    return photo:getRawMetadata(key)
+    local ok, value = pcall(function() return photo:getRawMetadata(key) end)
+    if ok then return value end
+    return nil
 end
 
 local function stringifyMetaValue(value)
@@ -235,67 +242,67 @@ local function stringifyMetaValue(value)
     return text
 end
 
+-- Valid Lightroom SDK keys, most reliable first.
+-- Raw *ISO8601 keys are strings like "2024-05-01T14:30:00"; raw dateTime* keys
+-- are numbers in Lightroom's epoch (seconds since 2001-01-01), not Unix time.
+local RAW_ISO_DATE_KEYS = {
+    "dateTimeOriginalISO8601",
+    "dateTimeDigitizedISO8601",
+    "dateTimeISO8601",
+}
+local RAW_NUMERIC_DATE_KEYS = {
+    "dateTimeOriginal",
+    "dateTimeDigitized",
+    "dateTime",
+}
+-- IPTC Date Created, only available as formatted metadata.
+local FORMATTED_DATE_KEYS = {
+    "dateCreated",
+}
+
+--- Convert a Lightroom (Cocoa-epoch) timestamp to date parts.
+local function partsFromLrTime(lrTime)
+    if type(lrTime) ~= "number" then
+        return nil
+    end
+    local ok, y, m, d, h, min, s = pcall(LrDate.timestampToComponents, lrTime)
+    if not ok or not y then
+        return nil
+    end
+    s = math.floor(tonumber(s) or 0)
+    local ts = os.time({ year = y, month = m, day = d, hour = h, min = min, sec = s })
+    if not ts then
+        return nil
+    end
+    return { year = y, month = m, day = d, hour = h, min = min, sec = s, ts = ts }
+end
+
 local function logPhotoDateProbe(photo, index)
     local path = safeGetRaw(photo, "path")
     local fileName = safeGetFormatted(photo, "fileName")
     local label = fileName or path or ("photo " .. tostring(index))
 
-    local probeKeys = {
-        "dateTimeOriginal",
-        "dateTime",
-        "dateCreated",
-        "captureTime",
-        "dateTimeOriginalISO8601",
-        "dateTimeISO8601",
-    }
-
     logger:trace("Date probe " .. tostring(index) .. ": " .. tostring(label))
-    for _, key in ipairs(probeKeys) do
-        local formattedVal = safeGetFormatted(photo, key)
-        local rawVal = safeGetRaw(photo, key)
-        logger:trace(
-            "  " .. key
-            .. " | formatted=" .. stringifyMetaValue(formattedVal)
-            .. " | raw=" .. stringifyMetaValue(rawVal)
-        )
+    for _, key in ipairs(RAW_ISO_DATE_KEYS) do
+        logger:trace("  raw " .. key .. " = " .. stringifyMetaValue(safeGetRaw(photo, key)))
+    end
+    for _, key in ipairs(RAW_NUMERIC_DATE_KEYS) do
+        logger:trace("  raw " .. key .. " = " .. stringifyMetaValue(safeGetRaw(photo, key)))
+    end
+    for _, key in ipairs(FORMATTED_DATE_KEYS) do
+        logger:trace("  formatted " .. key .. " = " .. stringifyMetaValue(safeGetFormatted(photo, key)))
     end
 end
 
---- Extract capture date from a photo using common metadata keys.
+--- Extract capture date from a photo using Lightroom's date metadata keys.
 local function extractPhotoCaptureParts(photo)
     if not photo then
         return nil
     end
 
-    local formattedKeys = {
-        "dateTimeOriginal",
-        "dateTime",
-        "dateCreated",
-        "captureTime",
-        "dateTimeISO8601",
-        "dateTimeOriginalISO8601",
-    }
-    for _, key in ipairs(formattedKeys) do
-        local value = safeGetFormatted(photo, key)
-        if value and value ~= "" then
-            local parsed = parsePhotoDateString(value)
-            if parsed then
-                return parsed
-            end
-        end
-    end
-
-    local rawDateKeys = {
-        "dateTimeOriginal",
-        "dateTime",
-        "dateCreated",
-        "captureTime",
-        "dateTimeOriginalISO8601",
-        "dateTimeISO8601",
-    }
-    for _, key in ipairs(rawDateKeys) do
+    for _, key in ipairs(RAW_ISO_DATE_KEYS) do
         local value = safeGetRaw(photo, key)
-        if value and value ~= "" then
+        if type(value) == "string" and value ~= "" then
             local parsed = parsePhotoDateString(value)
             if parsed then
                 return parsed
@@ -303,19 +310,20 @@ local function extractPhotoCaptureParts(photo)
         end
     end
 
-    local captureTs = safeGetRaw(photo, "captureTime")
-    if type(captureTs) == "number" and captureTs > 0 then
-        local parts = os.date("*t", captureTs)
-        if parts then
-            return {
-                year = parts.year,
-                month = parts.month,
-                day = parts.day,
-                hour = parts.hour,
-                min = parts.min,
-                sec = parts.sec,
-                ts = captureTs,
-            }
+    for _, key in ipairs(RAW_NUMERIC_DATE_KEYS) do
+        local parsed = partsFromLrTime(safeGetRaw(photo, key))
+        if parsed then
+            return parsed
+        end
+    end
+
+    for _, key in ipairs(FORMATTED_DATE_KEYS) do
+        local value = safeGetFormatted(photo, key)
+        if type(value) == "string" and value ~= "" then
+            local parsed = parsePhotoDateString(value)
+            if parsed then
+                return parsed
+            end
         end
     end
 
