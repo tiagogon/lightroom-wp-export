@@ -215,17 +215,28 @@ local function parsePhotoDateString(value)
 end
 
 -- Lightroom throws "Unknown key" for keys it does not support, so every lookup
--- is wrapped in pcall and treated as missing on error.
-local function safeGetFormatted(photo, key)
-    local ok, value = pcall(function() return photo:getFormattedMetadata(key) end)
-    if ok then return value end
+-- is protected and treated as missing on error. Metadata calls can yield, so
+-- this must be LrTasks.pcall: plain pcall fails with "Yielding is not allowed".
+local loggedMetaErrors = {}
+local function protectedMeta(photo, method, key)
+    local ok, value = LrTasks.pcall(function() return photo[method](photo, key) end)
+    if ok then
+        return value
+    end
+    local tag = method .. ":" .. key
+    if not loggedMetaErrors[tag] then
+        loggedMetaErrors[tag] = true
+        logger:trace("Metadata " .. tag .. " failed: " .. tostring(value))
+    end
     return nil
 end
 
+local function safeGetFormatted(photo, key)
+    return protectedMeta(photo, "getFormattedMetadata", key)
+end
+
 local function safeGetRaw(photo, key)
-    local ok, value = pcall(function() return photo:getRawMetadata(key) end)
-    if ok then return value end
-    return nil
+    return protectedMeta(photo, "getRawMetadata", key)
 end
 
 local function stringifyMetaValue(value)
@@ -335,7 +346,7 @@ local function resolveEarliestPhotoDate(exportSession)
     local photos
 
     if exportSession and type(exportSession.photosToExport) == "function" then
-        local okPhotos, exportPhotos = pcall(function()
+        local okPhotos, exportPhotos = LrTasks.pcall(function()
             return exportSession:photosToExport()
         end)
         if okPhotos and type(exportPhotos) == "table" and #exportPhotos > 0 then
@@ -346,7 +357,7 @@ local function resolveEarliestPhotoDate(exportSession)
 
     -- Fallback: use Lightroom's current target photos when session list is unavailable.
     if not photos or #photos == 0 then
-        local okCatalog, targetPhotos = pcall(function()
+        local okCatalog, targetPhotos = LrTasks.pcall(function()
             local catalog = LrApplication.activeCatalog()
             if not catalog then return nil end
 
@@ -395,7 +406,7 @@ local function resolveEarliestPhotoDate(exportSession)
 
     local catalog = LrApplication.activeCatalog()
     if catalog and type(catalog.withReadAccessDo) == "function" then
-        local okRead, readErr = pcall(function()
+        local okRead, readErr = LrTasks.pcall(function()
             catalog:withReadAccessDo(function()
                 scanPhotos()
             end)
